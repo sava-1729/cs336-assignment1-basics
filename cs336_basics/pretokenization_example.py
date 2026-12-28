@@ -1,5 +1,6 @@
 import os
-from typing import BinaryIO
+from typing import BinaryIO, List, Set, Dict, Tuple
+import regex as re
 
 
 def find_chunk_boundaries(
@@ -49,14 +50,263 @@ def find_chunk_boundaries(
     return sorted(set(chunk_boundaries))
 
 
-## Usage
-with open(..., "rb") as f:
-    num_processes = 4
-    boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+def pretokenize(text: str, special_tokens: Set[str], pretokenize_pattern: str) -> Dict[Tuple[bytes, ...], int]:
+    hard_splits = re.split("("+("|".join([re.escape(spltok) for spltok in special_tokens]))+")", text) # safe split by special tokens
+    pretoken_counts = {}
+    for part in hard_splits:
+        if str(part) not in special_tokens:
+            for pretoken_r in re.finditer(pretokenize_pattern, str(part)):
+                pretoken = pretoken_r.group()
+                if pretoken != "":
+                    byte_tuple = tuple(bytes([x]) for x in pretoken.encode('utf8')) # need to separate bytes so that merging can be done later
+                    if byte_tuple not in pretoken_counts:
+                        pretoken_counts[byte_tuple] = 0
+                    pretoken_counts[byte_tuple] += 1
+    # print(pretoken_counts)
+    return pretoken_counts
 
-    # The following is a serial implementation, but you can parallelize this
-    # by sending each start/end pair to a set of processes.
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
-        f.seek(start)
-        chunk = f.read(end - start).decode("utf-8", errors="ignore")
-        # Run pre-tokenization on your chunk and store the counts for each pre-token
+def bpe_tokenize(input_path, vocab_size, special_tokens, **kwargs) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+    VOCABULARY_BYTE2ID = {bytes([i]) : i for i in range(256)}
+    VOCABULARY_ID2BYTE = {i : bytes([i]) for i in range(256)}
+    BPE_MERGES = []
+    current_size = 256
+    for spl in special_tokens:
+        VOCABULARY_BYTE2ID[spl.encode('utf8')] = current_size
+        VOCABULARY_ID2BYTE[current_size] = spl.encode('utf8')
+        current_size += 1
+
+    with open(input_path, "rb") as f:
+        num_processes = 4
+        boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+
+        # The following is a serial implementation, but you can parallelize this
+        # by sending each start/end pair to a set of processes.
+        total_pretoken_counts = {}
+        for start, end in zip(boundaries[:-1], boundaries[1:]):
+            f.seek(start)
+            chunk = f.read(end - start).decode("utf-8", errors="ignore")
+            # print("Null characters in chunk:", chunk.count(chr(0)))
+            # Run pre-tokenization on your chunk and store the counts for each pre-token
+            chunk_pretoken_counts = pretokenize(chunk, special_tokens, PAT)
+            for pretoken_b, count in chunk_pretoken_counts.items():
+                if pretoken_b not in total_pretoken_counts:
+                    total_pretoken_counts[pretoken_b] = 0
+                total_pretoken_counts[pretoken_b] += count
+
+        # Compute byte-pair counts, and find highest occurring
+        bytepair_counts = {} # ID-pair -> # of occurrences
+        mostfreq_bytepair = None
+        count = 0
+        for pretoken_b in total_pretoken_counts:
+            for i in range(len(pretoken_b) - 1):
+                bytepair_i = (pretoken_b[i], pretoken_b[i+1]) # pretoken_b has type Tuple[bytes, ...]
+                if bytepair_i not in bytepair_counts:
+                    bytepair_counts[bytepair_i] = 0
+                bytepair_counts[bytepair_i] += total_pretoken_counts[pretoken_b]
+                if count < bytepair_counts[bytepair_i]:
+                    count = bytepair_counts[bytepair_i]
+                    mostfreq_bytepair = bytepair_i # tuple[bytes, bytes]
+                elif count == bytepair_counts[bytepair_i] and mostfreq_bytepair < bytepair_i:
+                    count = bytepair_counts[bytepair_i]
+                    mostfreq_bytepair = bytepair_i # tuple[bytes, bytes]
+        # print(bytepair_counts)
+        # Train the BPE tokenizer
+        while current_size < vocab_size:
+            if mostfreq_bytepair is None:
+                break
+
+            # Add to vocabulary
+            VOCABULARY_BYTE2ID[b"".join(mostfreq_bytepair)] = current_size
+            VOCABULARY_ID2BYTE[current_size] = b"".join(mostfreq_bytepair)
+            BPE_MERGES.append(mostfreq_bytepair)
+            current_size += 1
+
+            # Perform merging
+            new_pretoken_counts = {}
+            bytepair_counts = {} # ID-pair -> # of occurrences
+            new_mostfreq_bytepair = None
+            count = 0
+            for pretoken_b in total_pretoken_counts:
+                # Update pretokens
+                newpretoken_b = tuple()
+                i = 0
+                while i < len(pretoken_b):
+                    if i < len(pretoken_b) - 1 and mostfreq_bytepair == (pretoken_b[i], pretoken_b[i+1]):
+                        newpretoken_b += (pretoken_b[i] + pretoken_b[i+1],)
+                        i += 2
+                    else:
+                        newpretoken_b += (pretoken_b[i],)
+                        i += 1
+                new_pretoken_counts[newpretoken_b] = total_pretoken_counts[pretoken_b]
+
+                # Update byte-pair counts
+                for i in range(len(newpretoken_b) - 1):
+                    bytepair_i = (newpretoken_b[i], newpretoken_b[i+1]) # newpretoken_b has type Tuple[bytes, ...]
+                    if bytepair_i not in bytepair_counts:
+                        bytepair_counts[bytepair_i] = 0
+                    bytepair_counts[bytepair_i] += new_pretoken_counts[newpretoken_b]
+                    if count < bytepair_counts[bytepair_i]:
+                        count = bytepair_counts[bytepair_i]
+                        new_mostfreq_bytepair = bytepair_i
+                    elif count == bytepair_counts[bytepair_i] and new_mostfreq_bytepair < bytepair_i:
+                        count = bytepair_counts[bytepair_i]
+                        new_mostfreq_bytepair = bytepair_i # tuple[bytes, bytes]
+
+            total_pretoken_counts = new_pretoken_counts
+            mostfreq_bytepair = new_mostfreq_bytepair
+    return VOCABULARY_ID2BYTE, BPE_MERGES
+
+
+def pretokenize_fast(text: str, special_tokens: Set[str], pretokenize_pattern: str) -> Dict[Tuple[int, ...], int]:
+    hard_splits = [text]
+    if len(special_tokens) > 0:
+        hard_splits = re.split("("+("|".join([re.escape(spltok) for spltok in special_tokens]))+")", text) # safe split by special tokens
+    pretoken_counts = {}
+    for part in hard_splits:
+        if str(part) not in special_tokens:
+            for pretoken_r in re.finditer(pretokenize_pattern, str(part)):
+                pretoken = pretoken_r.group()
+                if pretoken != "":
+                    byte_tuple = tuple(x for x in pretoken.encode('utf8')) # storing each byte of pretoken as its vocab ID
+                    if byte_tuple not in pretoken_counts:
+                        pretoken_counts[byte_tuple] = 0
+                    pretoken_counts[byte_tuple] += 1
+    # print(pretoken_counts)
+    return pretoken_counts
+
+def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+    VOCABULARY_BYTE2ID = {bytes([i]) : i for i in range(256)}
+    VOCABULARY_ID2BYTE = {i : bytes([i]) for i in range(256)}
+    BPE_MERGES = []
+    current_size = 256
+    for spl in special_tokens:
+        VOCABULARY_BYTE2ID[spl.encode('utf8')] = current_size
+        VOCABULARY_ID2BYTE[current_size] = spl.encode('utf8')
+        current_size += 1
+
+    with open(input_path, "rb") as f:
+        num_processes = 4
+        boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+
+        # The following is a serial implementation, but you can parallelize this
+        # by sending each start/end pair to a set of processes.
+        total_pretoken_counts = {}
+        pretokens = set()
+        for start, end in zip(boundaries[:-1], boundaries[1:]):
+            f.seek(start)
+            chunk = f.read(end - start).decode("utf-8", errors="ignore")
+            # print("Null characters in chunk:", chunk.count(chr(0)))
+            # Run pre-tokenization on your chunk and store the counts for each pre-token
+            chunk_pretoken_counts = pretokenize_fast(chunk, special_tokens, PAT)
+            for pretoken_b, count in chunk_pretoken_counts.items():
+                if pretoken_b not in total_pretoken_counts:
+                    total_pretoken_counts[pretoken_b] = 0
+                total_pretoken_counts[pretoken_b] += count
+                pretokens.add(pretoken_b)
+        pretokens = list(pretokens)
+        if all(len(pretoken) == 1 for pretoken in pretokens):
+            return VOCABULARY_ID2BYTE, BPE_MERGES
+
+        # Compute byte-pair counts, and find highest occurring
+        bytepair_counts: Dict[Tuple[int, int], int] = {} # bytes-pair -> # of occurrences
+        bytepair_pos: Dict[Tuple[int, int], Dict[int, int]] = {}
+        for pretoken_idx, pretoken_b in enumerate(pretokens):
+            for i in range(len(pretoken_b) - 1):
+                bytepair_i = (pretoken_b[i], pretoken_b[i+1]) # pretoken_b has type Tuple[int, ...]
+                if bytepair_i not in bytepair_counts:
+                    bytepair_counts[bytepair_i] = 0
+                if bytepair_i not in bytepair_pos:
+                    bytepair_pos[bytepair_i] = {}
+                if pretoken_idx not in bytepair_pos[bytepair_i]:
+                    bytepair_pos[bytepair_i][pretoken_idx] = 0
+                bytepair_counts[bytepair_i] += total_pretoken_counts[pretoken_b]
+                bytepair_pos[bytepair_i][pretoken_idx] += 1
+        _, next_merge = max([(bytepair_counts[pair], tuple(VOCABULARY_ID2BYTE[x] for x in pair)) for pair in bytepair_counts])
+        mostfreq_bytepair = tuple(VOCABULARY_BYTE2ID[x] for x in next_merge)
+
+        # print(bytepair_counts)
+        # Train the BPE tokenizer
+        while current_size < vocab_size:
+            if mostfreq_bytepair is None:
+                break
+            # print(mostfreq_bytepair)
+            # Add to vocabulary
+            merged_symbol = b"".join(VOCABULARY_ID2BYTE[x] for x in mostfreq_bytepair)
+            merged_id = current_size
+            VOCABULARY_BYTE2ID[merged_symbol] = merged_id
+            VOCABULARY_ID2BYTE[merged_id] = merged_symbol
+            BPE_MERGES.append(tuple(VOCABULARY_ID2BYTE[x] for x in mostfreq_bytepair))
+            current_size += 1
+
+            # Update counts
+            for pretoken_index, count_in_pretoken in bytepair_pos[mostfreq_bytepair].items():
+                if count_in_pretoken == 0:
+                    continue
+                pretoken = pretokens[pretoken_index]
+                count = total_pretoken_counts[pretoken]
+                i = 0
+                while i < len(pretoken) - 1:
+                    if pretoken[i:i+2] == mostfreq_bytepair:
+                        if i != 0:
+                            old_prefix_pair = (pretoken[i-1], pretoken[i])
+                            new_prefix_pair = (pretoken[i-1], merged_id)
+                            if new_prefix_pair not in bytepair_counts:
+                                bytepair_counts[new_prefix_pair] = 0
+                            if new_prefix_pair not in bytepair_pos:
+                                bytepair_pos[new_prefix_pair] = {}
+                            if pretoken_index not in bytepair_pos[new_prefix_pair]:
+                                bytepair_pos[new_prefix_pair][pretoken_index] = 0
+                            bytepair_counts[new_prefix_pair] += count
+                            bytepair_counts[old_prefix_pair] -= count
+                            bytepair_pos[new_prefix_pair][pretoken_index] += 1
+                            bytepair_pos[old_prefix_pair][pretoken_index] -= 1
+                        if i+1 < len(pretoken) - 1:
+                            old_suffix_pair = (pretoken[i+1], pretoken[i+2])
+                            new_suffix_pair = (merged_id, pretoken[i+2])
+                            if new_suffix_pair not in bytepair_counts:
+                                bytepair_counts[new_suffix_pair] = 0
+                            if new_suffix_pair not in bytepair_pos:
+                                bytepair_pos[new_suffix_pair] = {}
+                            if pretoken_index not in bytepair_pos[new_suffix_pair]:
+                                bytepair_pos[new_suffix_pair][pretoken_index] = 0
+                            bytepair_counts[new_suffix_pair] += count
+                            bytepair_counts[old_suffix_pair] -= count
+                            bytepair_pos[new_suffix_pair][pretoken_index] += 1
+                            bytepair_pos[old_suffix_pair][pretoken_index] -= 1
+                        pretoken = pretoken[:i] + (merged_id, ) + pretoken[i+2:]
+                    i += 1
+                total_pretoken_counts[pretoken] = total_pretoken_counts[pretokens[pretoken_index]]
+                total_pretoken_counts[pretokens[pretoken_index]] = 0
+                pretokens[pretoken_index] = pretoken
+            bytepair_counts[mostfreq_bytepair] = 0
+            del bytepair_pos[mostfreq_bytepair]
+            # print(pretokens)
+            if all(len(pretoken) == 1 for pretoken in pretokens):
+                break
+            count, next_merge = max([(bytepair_counts[pair], tuple(VOCABULARY_ID2BYTE[x] for x in pair)) for pair in bytepair_counts])
+            mostfreq_bytepair = tuple(VOCABULARY_BYTE2ID[x] for x in next_merge)
+
+    return VOCABULARY_ID2BYTE, BPE_MERGES
+
+
+if __name__ == "__main__":
+    import json
+    import time
+
+    input_path = "data/TinyStoriesV2-GPT4-train.txt"
+    start_time = time.time()
+    vocab, merges = bpe_tokenize_fast(
+        input_path=input_path,
+        vocab_size=10000,
+        special_tokens=["<|endoftext|>"],
+    )
+    end_time = time.time()
+    print("Time elapsed:", end_time - start_time)
+    max_token_length = max(len(token) for token in vocab.values())
+    longest_tokens = [token for token in vocab.values() if len(token) == max_token_length]
+    print("Max token length:", max_token_length)
+    print(longest_tokens)

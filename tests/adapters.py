@@ -589,4 +589,6 @@ def run_train_bpe(
                 representing that <token1> was merged with <token2>.
                 Merges are ordered by order of creation.
     """
-    raise NotImplementedError
+    from cs336_basics.pretokenization_example import bpe_tokenize_fast
+    return bpe_tokenize_fast(input_path, vocab_size, special_tokens)
+    # raise NotImplementedError
