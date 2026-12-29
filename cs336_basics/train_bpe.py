@@ -1,6 +1,7 @@
 import os
 from typing import BinaryIO, List, Set, Dict, Tuple
 import regex as re
+from multiprocessing import Pool
 
 
 def find_chunk_boundaries(
@@ -158,11 +159,10 @@ def bpe_tokenize(input_path, vocab_size, special_tokens, **kwargs) -> tuple[dict
             mostfreq_bytepair = new_mostfreq_bytepair
     return VOCABULARY_ID2BYTE, BPE_MERGES
 
-
-def pretokenize_fast(text: str, special_tokens: Set[str], pretokenize_pattern: str) -> Dict[Tuple[int, ...], int]:
-    hard_splits = [text]
+def pretokenize_fast(input_text: str, special_tokens: Set[str], pretokenize_pattern: str):
+    hard_splits = [input_text]
     if len(special_tokens) > 0:
-        hard_splits = re.split("("+("|".join([re.escape(spltok) for spltok in special_tokens]))+")", text) # safe split by special tokens
+        hard_splits = re.split("("+("|".join([re.escape(spltok) for spltok in special_tokens]))+")", input_text) # safe split by special tokens
     pretoken_counts = {}
     for part in hard_splits:
         if str(part) not in special_tokens:
@@ -175,6 +175,12 @@ def pretokenize_fast(text: str, special_tokens: Set[str], pretokenize_pattern: s
                     pretoken_counts[byte_tuple] += 1
     # print(pretoken_counts)
     return pretoken_counts
+
+def pretokenize_from_file(input_path: str, start_byte: int, end_byte: int, special_tokens: Set[str], pretokenize_pattern: str) -> Dict[Tuple[int, ...], int]:
+    with open(input_path, "rb") as f:
+        f.seek(start_byte)
+        text = f.read(end_byte - start_byte).decode("utf-8", errors="ignore")
+        return pretokenize_fast(text, special_tokens, pretokenize_pattern)
 
 def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
@@ -189,20 +195,25 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
         current_size += 1
 
     with open(input_path, "rb") as f:
-        num_processes = 4
+        start_time = time.time()
+        num_processes = 10
         boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
+        print("Found chunk boundaries")
 
         # The following is a serial implementation, but you can parallelize this
         # by sending each start/end pair to a set of processes.
         total_pretoken_counts = {}
         pretokens = set()
+        pretokenize_args = []
         for start, end in zip(boundaries[:-1], boundaries[1:]):
-            f.seek(start)
-            chunk = f.read(end - start).decode("utf-8", errors="ignore")
-            # print("Null characters in chunk:", chunk.count(chr(0)))
-            # Run pre-tokenization on your chunk and store the counts for each pre-token
-            chunk_pretoken_counts = pretokenize_fast(chunk, special_tokens, PAT)
-            for pretoken_b, count in chunk_pretoken_counts.items():
+            pretokenize_args.append((input_path, start, end, special_tokens.copy(), PAT))
+        with Pool(processes=num_processes) as pool:
+            results = pool.starmap(pretokenize_from_file, pretokenize_args)
+        end_time = time.time()
+        print(f"Pretokenization complete in {end_time-start_time} s.")
+        # Run pre-tokenization on your chunk and store the counts for each pre-token
+        for result in results:
+            for pretoken_b, count in result.items():
                 if pretoken_b not in total_pretoken_counts:
                     total_pretoken_counts[pretoken_b] = 0
                 total_pretoken_counts[pretoken_b] += count
@@ -296,12 +307,17 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
 if __name__ == "__main__":
     import json
     import time
+    import argparse
+    argparser = argparse.ArgumentParser()
+    argparser.add_argument("input_path", type=str)
+    argparser.add_argument("max_vocab_size", type=int)
+    args = argparser.parse_args()
 
     input_path = "data/TinyStoriesV2-GPT4-train.txt"
     start_time = time.time()
     vocab, merges = bpe_tokenize_fast(
-        input_path=input_path,
-        vocab_size=10000,
+        input_path=args.input_path,
+        vocab_size=args.max_vocab_size,
         special_tokens=["<|endoftext|>"],
     )
     end_time = time.time()
@@ -310,3 +326,9 @@ if __name__ == "__main__":
     longest_tokens = [token for token in vocab.values() if len(token) == max_token_length]
     print("Max token length:", max_token_length)
     print(longest_tokens)
+    with open("out/TinyStoriesV2-GPT4-train_tokenizer_vocab.json", "w+", encoding="utf-8") as f:
+        vocab_hex = {token_id: token.hex() for token_id, token in vocab.items()}
+        json.dump(vocab_hex, f, indent=4, ensure_ascii=False)
+    with open("out/TinyStoriesV2-GPT4-train_tokenizer_merges.txt", "w+", encoding="utf-8") as f:
+        for token1, token2 in merges:
+            f.write(f"{token1.hex()} {token2.hex()}\n")
