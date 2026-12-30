@@ -2,7 +2,7 @@ import os
 from typing import BinaryIO, List, Set, Dict, Tuple
 import regex as re
 from multiprocessing import Pool
-
+from tqdm import tqdm
 
 def find_chunk_boundaries(
     file: BinaryIO,
@@ -164,7 +164,7 @@ def pretokenize_fast(input_text: str, special_tokens: Set[str], pretokenize_patt
     if len(special_tokens) > 0:
         hard_splits = re.split("("+("|".join([re.escape(spltok) for spltok in special_tokens]))+")", input_text) # safe split by special tokens
     pretoken_counts = {}
-    for part in hard_splits:
+    for part in tqdm(hard_splits):
         if str(part) not in special_tokens:
             for pretoken_r in re.finditer(pretokenize_pattern, str(part)):
                 pretoken = pretoken_r.group()
@@ -196,7 +196,7 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
 
     with open(input_path, "rb") as f:
         start_time = time.time()
-        num_processes = 10
+        num_processes = kwargs.get("num_pretokenization_processes", 10)
         boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
         print("Found chunk boundaries")
 
@@ -210,7 +210,6 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
         with Pool(processes=num_processes) as pool:
             results = pool.starmap(pretokenize_from_file, pretokenize_args)
         end_time = time.time()
-        print(f"Pretokenization complete in {end_time-start_time} s.")
         # Run pre-tokenization on your chunk and store the counts for each pre-token
         for result in results:
             for pretoken_b, count in result.items():
@@ -219,6 +218,7 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
                 total_pretoken_counts[pretoken_b] += count
                 pretokens.add(pretoken_b)
         pretokens = list(pretokens)
+        print(f"Pretokenization complete in {end_time-start_time} s. {len(pretokens)} pretokens generated.")
         if all(len(pretoken) == 1 for pretoken in pretokens):
             return VOCABULARY_ID2BYTE, BPE_MERGES
 
@@ -242,6 +242,8 @@ def bpe_tokenize_fast(input_path, vocab_size, special_tokens, **kwargs) -> tuple
         # print(bytepair_counts)
         # Train the BPE tokenizer
         while current_size < vocab_size:
+            if current_size % 500 == 0:
+                print("Current vocab size:", current_size)
             if mostfreq_bytepair is None:
                 break
             # print(mostfreq_bytepair)
@@ -308,27 +310,36 @@ if __name__ == "__main__":
     import json
     import time
     import argparse
+    from pathlib import Path
     argparser = argparse.ArgumentParser()
-    argparser.add_argument("input_path", type=str)
+    argparser.add_argument("input_path", type=Path)
     argparser.add_argument("max_vocab_size", type=int)
+    argparser.add_argument("num_processes", type=int, choices=list(range(21)))
     args = argparser.parse_args()
 
-    input_path = "data/TinyStoriesV2-GPT4-train.txt"
     start_time = time.time()
     vocab, merges = bpe_tokenize_fast(
-        input_path=args.input_path,
+        input_path=str(args.input_path),
         vocab_size=args.max_vocab_size,
         special_tokens=["<|endoftext|>"],
+        num_tokenization_processes=args.num_processes
     )
     end_time = time.time()
     print("Time elapsed:", end_time - start_time)
-    max_token_length = max(len(token) for token in vocab.values())
-    longest_tokens = [token for token in vocab.values() if len(token) == max_token_length]
-    print("Max token length:", max_token_length)
-    print(longest_tokens)
-    with open("out/TinyStoriesV2-GPT4-train_tokenizer_vocab.json", "w+", encoding="utf-8") as f:
+    outdir: Path = args.input_path.parent.parent / "out"
+    outdir.mkdir(parents=True, exist_ok=True)
+    vocab_outpath = outdir / (args.input_path.stem + "_vocab.json")
+    merges_outpath = outdir / (args.input_path.stem + "_merges.txt")
+    largesttokens_outpath = outdir / (args.input_path.stem + "_largesttokens.txt")
+
+    with open(vocab_outpath, "w+", encoding="utf-8") as f:
         vocab_hex = {token_id: token.hex() for token_id, token in vocab.items()}
         json.dump(vocab_hex, f, indent=4, ensure_ascii=False)
-    with open("out/TinyStoriesV2-GPT4-train_tokenizer_merges.txt", "w+", encoding="utf-8") as f:
+    with open(merges_outpath, "w+", encoding="utf-8") as f:
         for token1, token2 in merges:
             f.write(f"{token1.hex()} {token2.hex()}\n")
+    with open(largesttokens_outpath, "w+", encoding="utf-8") as f:
+        max_token_length = max(len(token) for token in vocab.values())
+        longest_tokens = [token for token in vocab.values() if len(token) == max_token_length]
+        f.write(f"Max token length: {max_token_length}\n")
+        f.write(str(longest_tokens))
