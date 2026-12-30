@@ -28,9 +28,10 @@ def run_linear(
     Returns:
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
-
-    raise NotImplementedError
-
+    from cs336_basics.feedforward_layers import Linear_cs336
+    linear_layer = Linear_cs336(d_in, d_out, weights.device, weights.dtype)
+    torch.nn.Module.load_state_dict(linear_layer, {"W": weights}, strict=False)
+    return linear_layer.forward(in_features.to(weights.device))
 
 def run_embedding(
     vocab_size: int,
@@ -50,8 +51,10 @@ def run_embedding(
     Returns:
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
-
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import Embedding_cs336
+    embed_layer = Embedding_cs336(vocab_size, d_model)
+    torch.nn.Module.load_state_dict(embed_layer, {"embedding_LUT": weights}, strict=False)
+    return embed_layer.forward(token_ids)
 
 
 def run_swiglu(
@@ -83,7 +86,12 @@ def run_swiglu(
     # swiglu.w1.weight.data = w1_weight
     # swiglu.w2.weight.data = w2_weight
     # swiglu.w3.weight.data = w3_weight
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import SwiGLU_cs336
+    swiglu_layer = SwiGLU_cs336(d_model, d_ff)
+    swiglu_layer.W1.load_state_dict({"W": w1_weight}, strict=False)
+    swiglu_layer.W2.load_state_dict({"W": w2_weight}, strict=False)
+    swiglu_layer.W3.load_state_dict({"W": w3_weight}, strict=False)
+    return swiglu_layer.forward(in_features)
 
 
 def run_scaled_dot_product_attention(
@@ -104,7 +112,8 @@ def run_scaled_dot_product_attention(
     Returns:
         Float[Tensor, " ... queries d_v"]: Output of SDPA
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import scaled_dot_product_attention_cs336
+    return scaled_dot_product_attention_cs336(Q, K, V, mask)
 
 
 def run_multihead_self_attention(
@@ -138,7 +147,13 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import CausalMultiHeadSelfAttention_cs336
+    msa = CausalMultiHeadSelfAttention_cs336(d_model, num_heads)
+    msa.W_Q.load_state_dict({"W": q_proj_weight}, strict=False)
+    msa.W_K.load_state_dict({"W": k_proj_weight}, strict=False)
+    msa.W_V.load_state_dict({"W": v_proj_weight}, strict=False)
+    msa.W_O.load_state_dict({"W": o_proj_weight}, strict=False)
+    return msa.forward(in_features)
 
 
 def run_multihead_self_attention_with_rope(
@@ -178,7 +193,14 @@ def run_multihead_self_attention_with_rope(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import CausalMultiHeadSelfAttention_cs336
+    msa = CausalMultiHeadSelfAttention_cs336(d_model, num_heads, apply_rope=True, theta=theta, max_seq_len=max_seq_len)
+    msa.W_Q.load_state_dict({"W": q_proj_weight}, strict=False)
+    msa.W_K.load_state_dict({"W": k_proj_weight}, strict=False)
+    msa.W_V.load_state_dict({"W": v_proj_weight}, strict=False)
+    msa.W_O.load_state_dict({"W": o_proj_weight}, strict=False)
+    return msa.forward(in_features, token_positions=token_positions)
+
 
 
 def run_rope(
@@ -200,7 +222,9 @@ def run_rope(
     Returns:
         Float[Tensor, " ... sequence_length d_k"]: Tensor with RoPEd input.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import RotaryPositionalEmbedding_cs336
+    rope = RotaryPositionalEmbedding_cs336(theta, d_k, max_seq_len, device=in_query_or_key.device)
+    return rope.forward(in_query_or_key, token_positions)
 
 
 def run_transformer_block(
@@ -273,8 +297,20 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
-
+    from cs336_basics.feedforward_layers import TransformerBlock_cs336
+    transformer = TransformerBlock_cs336(d_model, num_heads, d_ff, max_seq_len, theta)
+    transformer.load_state_dict({
+                                    "layernorm1.gain": weights["ln1.weight"],
+                                    "layernorm2.gain": weights["ln2.weight"],
+                                    "attn.W_Q.W": weights["attn.q_proj.weight"],
+                                    "attn.W_K.W": weights["attn.k_proj.weight"],
+                                    "attn.W_V.W": weights["attn.v_proj.weight"],
+                                    "attn.W_O.W": weights["attn.output_proj.weight"],
+                                    "ffn.W1.W": weights["ffn.w1.weight"],
+                                    "ffn.W2.W": weights["ffn.w2.weight"],
+                                    "ffn.W3.W": weights["ffn.w3.weight"],
+                                 }, strict=False)
+    return transformer.forward(in_features)
 
 def run_transformer_lm(
     vocab_size: int,
@@ -355,7 +391,24 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import TransformerLM_cs336
+    transformer_lm = TransformerLM_cs336(vocab_size, context_length, num_layers, d_model, num_heads, d_ff, rope_theta)
+    transformer_lm.load_state_dict({"input_embedding.embedding_LUT": weights["token_embeddings.weight"],
+                  "layer_norm.gain": weights["ln_final.weight"],
+                  "lm_head.W": weights["lm_head.weight"]}, strict=False)
+    for i in range(num_layers):
+        transformer_lm.transformer_blocks[i].load_state_dict({
+                            "layernorm1.gain": weights[f"layers.{i}.ln1.weight"],
+                            "layernorm2.gain": weights[f"layers.{i}.ln2.weight"],
+                            "attn.W_Q.W": weights[f"layers.{i}.attn.q_proj.weight"],
+                            "attn.W_K.W": weights[f"layers.{i}.attn.k_proj.weight"],
+                            "attn.W_V.W": weights[f"layers.{i}.attn.v_proj.weight"],
+                            "attn.W_O.W": weights[f"layers.{i}.attn.output_proj.weight"],
+                            "ffn.W1.W": weights[f"layers.{i}.ffn.w1.weight"],
+                            "ffn.W2.W": weights[f"layers.{i}.ffn.w2.weight"],
+                            "ffn.W3.W": weights[f"layers.{i}.ffn.w3.weight"],
+                        }, strict=False)
+    return transformer_lm.forward(in_indices)
 
 
 def run_rmsnorm(
@@ -378,7 +431,10 @@ def run_rmsnorm(
         Float[Tensor,"... d_model"]: Tensor of with the same shape as `in_features` with the output of running
         RMSNorm of the `in_features`.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import RMSNorm_cs336
+    rmsnorm_layer = RMSNorm_cs336(d_model, eps=eps)
+    torch.nn.Module.load_state_dict(rmsnorm_layer, {"gain": weights}, strict=False)
+    return rmsnorm_layer.forward(in_features)
 
 
 def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
@@ -431,7 +487,8 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
         Float[Tensor, "..."]: Tensor of with the same shape as `in_features` with the output of
         softmax normalizing the specified `dim`.
     """
-    raise NotImplementedError
+    from cs336_basics.feedforward_layers import softmax_cs336
+    return softmax_cs336(in_features, dim)
 
 
 def run_cross_entropy(
